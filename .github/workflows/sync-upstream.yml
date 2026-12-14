@@ -1,0 +1,35 @@
+name: Sync upstream main
+
+on:
+  schedule:
+    - cron: '37 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'tomyf-dev/orca' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fast-forward main to stablyai/orca
+        shell: bash
+        env:
+          # The built-in token may not update files under .github/workflows.
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+        run: |
+          upstream=$(gh api repos/stablyai/orca/git/ref/heads/main --jq '.object.sha')
+          current=$(gh api repos/tomyf-dev/orca/git/ref/heads/main --jq '.object.sha')
+          if [[ "$current" == "$upstream" ]]; then
+            echo "main is already at $current"
+            exit 0
+          fi
+
+          gh api --method PATCH repos/tomyf-dev/orca/git/refs/heads/main \
+            -f sha="$upstream" -F force=false --jq '.object.sha'
