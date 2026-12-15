@@ -5,8 +5,7 @@ on:
     - cron: '37 */6 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: sync-upstream-main
@@ -18,11 +17,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.ORCA_SYNC_CLIENT_ID }}
+          private-key: ${{ secrets.ORCA_SYNC_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Fast-forward main to stablyai/orca
         shell: bash
         env:
-          # The built-in token may not update files under .github/workflows.
-          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           upstream=$(gh api repos/stablyai/orca/git/ref/heads/main --jq '.object.sha')
           current=$(gh api repos/tomyf-dev/orca/git/ref/heads/main --jq '.object.sha')
