@@ -4,8 +4,21 @@ on:
   schedule:
     - cron: '37 */6 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Sync and clean up, preview current main, or clean up current main
+        type: choice
+        required: true
+        default: sync
+        options:
+          - sync
+          - dry-run
+          - cleanup-only
 
 permissions: {}
+
+env:
+  MODE: ${{ github.event_name == 'schedule' && 'sync' || inputs.mode }}
 
 concurrency:
   group: sync-upstream-main
@@ -14,10 +27,16 @@ concurrency:
 jobs:
   sync:
     if: github.repository == 'tomyf-dev/orca' && github.ref == 'refs/heads/custom'
+    permissions:
+      contents: read
+    outputs:
+      main: ${{ steps.resolve.outputs.main }}
+      workflows: ${{ steps.resolve.outputs.workflows }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Create GitHub App token
+        if: env.MODE == 'sync'
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -26,17 +45,197 @@ jobs:
           permission-contents: write
           permission-workflows: write
 
-      - name: Fast-forward main to stablyai/orca
-        shell: bash
+      - name: Verify upstream and fast-forward main in sync mode
+        id: resolve
+        shell: python
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         run: |
-          upstream=$(gh api repos/stablyai/orca/git/ref/heads/main --jq '.object.sha')
-          current=$(gh api repos/tomyf-dev/orca/git/ref/heads/main --jq '.object.sha')
-          if [[ "$current" == "$upstream" ]]; then
-            echo "main is already at $current"
-            exit 0
-          fi
+          import json, os, re, subprocess
 
-          gh api --method PATCH repos/tomyf-dev/orca/git/refs/heads/main \
-            -f sha="$upstream" -F force=false --jq '.object.sha'
+          fork = 'repos/tomyf-dev/orca'
+          source = 'repos/stablyai/orca'
+          mode = os.environ['MODE']
+          summary = open(os.environ['GITHUB_STEP_SUMMARY'], 'a')
+
+          def api(path, *args):
+              return json.loads(subprocess.check_output(['gh', 'api', path, *args]))
+
+          def sha(value):
+              if not re.fullmatch('[0-9a-f]{40}', value):
+                  raise ValueError('Invalid Git object ID')
+              return value
+
+          def main(repo):
+              return sha(api(f'{repo}/git/ref/heads/main')['object']['sha'])
+
+          def tree(repo, oid):
+              data = api(f'{repo}/git/trees/{oid}')
+              if data['truncated'] is not False:
+                  raise ValueError('Incomplete Git tree')
+              return {item['path']: item for item in data['tree']}
+
+          try:
+              if mode not in ('sync', 'dry-run', 'cleanup-only'):
+                  raise ValueError('Unknown mode')
+              upstream, current = main(source), main(fork)
+              repo, target = (source, upstream) if mode == 'sync' else (fork, current)
+              print(f'## {mode}\n\nmain `{current}` · upstream `{upstream}`', file=summary)
+              if mode != 'sync' and current != upstream:
+                  comparison = api(f'{source}/compare/{current}...{upstream}?per_page=1')
+                  if comparison['status'] != 'ahead' or comparison['merge_base_commit']['sha'] != current:
+                      raise ValueError('main is not an ancestor of upstream main')
+
+              directory = target
+              for name in ('.github', 'workflows'):
+                  entry = tree(repo, directory)[name]
+                  if entry['type'] != 'tree':
+                      raise ValueError('Invalid workflows directory')
+                  directory = sha(entry['sha'])
+              if 'sync-upstream.yml' in tree(repo, directory):
+                  raise ValueError('Policy exception collision: .github/workflows/sync-upstream.yml')
+
+              if mode == 'sync' and current != target:
+                  if main(fork) != current:
+                      raise ValueError('main changed before sync')
+                  api(f'{fork}/git/refs/heads/main', '-X', 'PATCH', '-f', f'sha={target}', '-F', 'force=false')
+              actual = main(fork)
+              if actual != target:
+                  raise ValueError('main does not match the verified commit')
+              print(f'\nVerified main `{actual}`', file=summary)
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  print(f'main={actual}\nworkflows={directory}', file=output)
+          except Exception as error:
+              print(f'\nFailed: {error}', file=summary)
+              raise
+
+  dry-run:
+    needs: sync
+    if: needs.sync.result == 'success' && inputs.mode == 'dry-run'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps: &reconcile
+      - name: Reconcile registered workflows with verified main
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN: ${{ needs.sync.outputs.main }}
+          WORKFLOWS: ${{ needs.sync.outputs.workflows }}
+        run: |
+          import json, os, re, subprocess, time
+
+          mode = os.environ['MODE']
+          main = os.environ['MAIN']
+          directory = os.environ['WORKFLOWS']
+          prefix = '.github/workflows/'
+          extra_protected_paths = set()
+          protected = {prefix + 'sync-upstream.yml'} | extra_protected_paths
+          summary = open(os.environ['GITHUB_STEP_SUMMARY'], 'a', buffering=1)
+
+          def report(message):
+              print(message)
+              print('    ' + message, file=summary)
+
+          def api(path, *args):
+              data = subprocess.check_output(['gh', 'api', 'repos/tomyf-dev/orca/' + path, *args])
+              return json.loads(data) if data else None
+
+          def check_main():
+              if api('git/ref/heads/main')['object']['sha'] != main:
+                  raise ValueError('main changed during reconciliation')
+
+          def inventory():
+              workflows = {}
+              ids = set()
+              total = None
+              page = 1
+              while True:
+                  data = api(f'actions/workflows?per_page=100&page={page}')
+                  if total is None:
+                      total = data['total_count']
+                  rows = data['workflows']
+                  if data['total_count'] != total or len(rows) != min(100, total - len(ids)):
+                      raise ValueError('Incomplete or changing workflow list')
+                  for row in rows:
+                      path, wid = row['path'], row['id']
+                      if not path or not row['state'] or type(wid) != int or wid <= 0:
+                          raise ValueError('Invalid workflow metadata')
+                      if path in workflows or wid in ids:
+                          raise ValueError('Duplicate workflow path or ID')
+                      workflows[path] = row
+                      ids.add(wid)
+                  if len(ids) == total:
+                      return workflows
+                  page += 1
+
+          def state(wid, path):
+              row = api(f'actions/workflows/{wid}')
+              if row['id'] != wid or row['path'] != path:
+                  raise ValueError('Workflow identity changed')
+              return row['state']
+
+          disabled = 0
+          try:
+              if not all(re.fullmatch('[0-9a-f]{40}', oid) for oid in (main, directory)):
+                  raise ValueError('Missing verified Git object IDs')
+              check_main()
+              tree = api(f'git/trees/{directory}')
+              if tree['truncated'] is not False or tree['sha'] != directory or not isinstance(tree['tree'], list):
+                  raise ValueError('Incomplete or incorrect workflow tree')
+              paths = {prefix + item['path'] for item in tree['tree']
+                       if item['type'] == 'blob' and item['mode'] in ('100644', '100755')
+                       and '/' not in item['path'] and item['path'].endswith(('.yml', '.yaml'))}
+              protected.update(path for path in paths if path.startswith(prefix + 'custom-'))
+              for path in sorted(paths & protected):
+                  report('Reserved path collision, protected: ' + json.dumps(path))
+              expected = paths - protected
+              for delay in (0, 5, 15):
+                  time.sleep(delay)
+                  workflows = inventory()
+                  missing = expected - workflows.keys()
+                  if not missing:
+                      break
+              if missing:
+                  raise ValueError('Unregistered paths: ' + json.dumps(sorted(missing)))
+              check_main()
+              targets = [(workflows[p]['id'], p) for p in sorted(expected) if workflows[p]['state'] == 'active']
+              report(f'{mode}: main={main} files={len(paths)} registered={len(workflows)} candidates={len(targets)}')
+              for path, row in workflows.items():
+                  if path not in expected and row['state'] == 'active':
+                      report(f"Protected {row['id']} {json.dumps(path)}")
+              for wid, path in targets:
+                  report(f'Candidate {wid} {json.dumps(path)}')
+              if mode in ('sync', 'cleanup-only'):
+                  for wid, path in targets:
+                      report(f'Checking {wid} {json.dumps(path)}')
+                      if state(wid, path) != 'active':
+                          raise ValueError('Workflow state changed')
+                      check_main()
+                      api(f'actions/workflows/{wid}/disable', '-X', 'PUT')
+                      for delay in (0, 2, 5):
+                          time.sleep(delay)
+                          if state(wid, path) == 'disabled_manually':
+                              break
+                      else:
+                          raise ValueError(f'Disable not confirmed for {wid}')
+                      disabled += 1
+                      report(f'Confirmed {wid} disabled_manually')
+              check_main()
+          except Exception as error:
+              report(f'Failed: {error}')
+              raise
+          finally:
+              report(f'Confirmed disabled={disabled}')
+
+  cleanup:
+    needs: sync
+    if: needs.sync.result == 'success' && (github.event_name == 'schedule' || inputs.mode == 'sync' || inputs.mode == 'cleanup-only')
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps: *reconcile
